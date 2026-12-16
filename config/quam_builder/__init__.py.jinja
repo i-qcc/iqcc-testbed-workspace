@@ -1,0 +1,77 @@
+{% if environment == 'learn' -%}
+{% if hardware == 'fixed_freq' -%}
+from quam_builder.architecture.superconducting.qpu import FixedFrequencyQuam as Quam
+{%- else -%}
+{#- tunable couplers live on the qubit pairs of FluxTunableQuam, so tunable_transmon and tunable_coupler share it -#}
+from quam_builder.architecture.superconducting.qpu import FluxTunableQuam as Quam
+{%- endif %}
+{%- else -%}
+"""The QUAM class for the active backend, imported by every node as ``Quam``.
+
+A checkout holds one qualibrate project per backend (see ``config/qualibrate``).
+The active project names the backend, and the backend's hardware picks the
+QUAM class: from ``config/backends.toml`` (written by install.py for a backend
+given as ``--backend <name>:<hardware>``) if it lists the backend, else from
+BACKEND_TO_FEATURES. Switch backends with
+``uv run python user_scripts/switch_backend.py <backend>``.
+"""
+
+import os
+import tomllib
+from pathlib import Path
+
+from qualibrate_config.resolvers import get_qualibrate_config, get_qualibrate_config_path
+
+# Backend -> features (the hardware layer(s) whose nodes it needs, plus extras).
+# Keep identical in iqcc_setup.py, iqcc_learn_setup.py and config/quam_builder/__init__.py.jinja.
+# fixed_freq = fixed-frequency transmons; tunable_transmon = flux-tunable transmons,
+# fixed couplers; tunable_coupler = flux-tunable transmons and tunable couplers.
+BACKEND_TO_FEATURES = {'gilboa': ['tunable_transmon'], 'arbel': ['tunable_transmon'], 'qolab': ['tunable_transmon'], 'toshiko': ['fixed_freq'], 'meiron': ['tunable_coupler']}
+# Hardware layers, least to most capable.
+HARDWARE_LAYERS = ("fixed_freq", "tunable_transmon", "tunable_coupler")
+
+
+def features_to_hardware(features):
+    """The hardware a feature set describes: tunable_coupler > tunable_transmon > fixed_freq."""
+    for layer in reversed(HARDWARE_LAYERS):
+        if layer in features:
+            return layer
+    raise ValueError(f"no hardware layer in features {sorted(features)}")
+
+
+# install.py writes this (and parses BACKEND_TO_FEATURES out of this file, without importing it).
+BACKENDS_FILE = Path(os.environ.get("REPO_ROOT") or Path(__file__).resolve().parents[2]) / "config" / "backends.toml"
+
+
+def active_backend() -> str:
+    """Name of the active qualibrate project, which is the backend name."""
+    return get_qualibrate_config(get_qualibrate_config_path()).project
+
+
+def backend_hardware(backend: str) -> str:
+    """The hardware of a backend: config/backends.toml first, then BACKEND_TO_FEATURES."""
+    if BACKENDS_FILE.is_file():
+        with BACKENDS_FILE.open("rb") as f:
+            hardware = tomllib.load(f).get("hardware", {}).get(backend)
+        if hardware in HARDWARE_LAYERS:
+            return hardware
+    if backend in BACKEND_TO_FEATURES:
+        return features_to_hardware(BACKEND_TO_FEATURES[backend])
+    raise ImportError(
+        f"The active qualibrate project '{backend}' is not a known backend. Switch to one "
+        "with 'uv run python user_scripts/switch_backend.py <backend>', or add it with "
+        f"'uv run install.py --backend {backend}:<hardware>'."
+    )
+
+
+HARDWARE = backend_hardware(active_backend())
+
+if HARDWARE == "fixed_freq":
+    from quam_builder.architecture.superconducting.qpu import FixedFrequencyQuam as Quam
+else:
+    # tunable couplers live on the qubit pairs of FluxTunableQuam, so tunable_transmon
+    # and tunable_coupler share it
+    from quam_builder.architecture.superconducting.qpu import FluxTunableQuam as Quam
+
+__all__ = ["Quam", "BACKEND_TO_FEATURES", "HARDWARE", "active_backend", "backend_hardware", "features_to_hardware"]
+{%- endif %}

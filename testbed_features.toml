@@ -1,0 +1,12 @@
+# Test-bed edition only (deleted from the public snapshot, never rendered into a checkout).
+#
+# Maps IQCC API tokens, by hash, to the features iqcc_setup.py renders for them. One
+# [[entry]] per client; several hashes per entry allow token rotation. No names here:
+# client names live only in the CLIENT_NAMES Actions secret.
+#
+# Hash a token with (reads stdin, never argv):
+#     uv run scripts/hash_token.py
+#
+# [[entry]]
+# hashes = ["sha256:<64 hex>"]
+# features = ["tunable_transmon", "instruments"]
