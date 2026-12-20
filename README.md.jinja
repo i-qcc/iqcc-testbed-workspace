@@ -1,0 +1,221 @@
+# {% if environment == 'learn' %}{{ backend }}{% else %}IQCC{% endif %} calibration workspace
+
+This repo is the starting point for running **pulse-level experiments on quantum
+hardware** through the Quantum Machines (QM) software stack. It's a working Python
+project, not a tutorial: it already has a working set of calibration scripts, a
+structured model of your quantum setup, and the plumbing to pull your system's
+current state from the cloud and run against real (or simulated) hardware. The rest
+of this README walks through what's here, starting broad and getting more technical
+as it goes — skim what you need, and follow the links for anything you want to go
+deeper on.
+
+## Folder organization
+
+| Folder | What's in it |
+|---|---|
+| `calibrations/` | The calibration scripts you run, numbered to suggest run order (e.g. `00_hello_qua.py`, `02a_resonator_spectroscopy.py`, ...). Each one defines a `qualibrate` node: a self-contained, runnable step that builds a QUA program, runs it, and saves its results. |
+| `calibration_utils/` | Shared code imported by the scripts in `calibrations/` — one subpackage per calibration, each holding its parameter definitions and, where relevant, its data-analysis and plotting logic. `calibrations/*.py` is the entry point; `calibration_utils/` is the reusable logic behind it. |
+| `config/` | Everything that describes *this* project's setup: which QUAM class models your QPU (`quam_builder/`), `qualibrate`'s own configuration (`qualibrate/`{% if environment != 'learn' %}, one project per backend{% endif %}), and the live state of your quantum system (`quam-state/`, holding `wiring.json`/`state.json`{% if environment != 'learn' %} in one folder per backend{% endif %}). |
+| `00_start_here.ipynb`, `01_workflow.ipynb` | Jupyter notebooks. `00_start_here` walks through the anatomy of a node, part by part, with links to the docs of each package. `01_workflow` pulls the latest state and wiring, runs several nodes in sequence and shows their results. |
+| `01_workflow_marimo.py` | The same workflow as `01_workflow`, as an interactive [marimo](https://marimo.io) app: pick the node and qubits from dropdowns, edit parameters in a form, press Run and browse the plots in tabs. Open it with {% if environment == 'learn' %}the marimo launcher{% else %}`uv run marimo edit 01_workflow_marimo.py`{% endif %}. |
+| `data/` | Where calibration runs write their output datasets{% if environment != 'learn' %} (one folder per backend){% endif %}. |
+| `logs/` | Where `qualibrate` writes run logs. |
+{% if environment == 'learn' %}| `user_scripts/` | Small utility scripts you run directly, such as `download_state_and_wiring.py`, which pulls the latest system state from the cloud into `config/quam-state/`. |{% else %}| `user_scripts/` | Small utility scripts you run directly: `download_state_and_wiring.py` pulls the latest system state from the cloud into `config/quam-state/`, `sync_state_and_wiring.py` merges the latest cloud state into your local one, and `switch_backend.py` changes which backend you're working on. |{% endif %}
+{% if environment != 'learn' %}| `.claude/skills/` | Instructions for AI coding assistants ([Claude Code](https://claude.com/claude-code) and [Cursor](https://cursor.com) both pick them up): creating and editing calibration nodes, debugging fits on stored runs, managing backends and state, syncing with the cloud, and troubleshooting. Just ask the assistant; [`SKILLS.md`](SKILLS.md) lists them. |
+{% endif %}| `_build_assets/` | Internal build/runtime plumbing — sets up the environment variables described below. Not something you need to touch day-to-day. |
+
+`install.py` (see [Installing](#installing) below) is what wires `config/`, `data/`,
+and `logs/` together the first time you set the project up.
+
+## QM packages used in this repo
+
+Running an experiment here means going from a pulse-level program, up through a
+model of your physical system, up through an orchestration layer that runs and
+tracks calibrations, connected to a cloud service that keeps that model in sync with
+the real hardware. Each package below is one layer of that stack, roughly in that
+order.
+
+**[QUA](https://docs.quantum-machines.co/)** (package `qm-qua`) is the pulse-level
+language for programming quantum hardware — the actual sequences of pulses, waits,
+and measurements sent to the machine. It's imported directly (`from qm.qua import
+*`) in every script under `calibrations/`, where the pulse sequence for that
+calibration is written using it (e.g. `calibrations/00_hello_qua.py`).
+
+**[QUAM](https://qua-platform.github.io/quam/)** (package `quam`, the "Quantum
+Abstract Machine") is a structured, persistent model of your quantum setup —
+qubits, resonators, drive lines, couplers, and their calibrated parameters — that
+sits above QUA. Rather than hand-writing hardware configuration for every script,
+each calibration loads this model once (`Quam.load()`) and reads/writes to it as
+qubits get characterized.
+
+**[quam-builder](https://github.com/qua-platform/quam-builder)** builds the
+concrete QUAM class for your specific QPU architecture. `config/quam_builder/`
+resolves to the right one for this project, so the rest of the code just imports
+`Quam` without needing to know the underlying architecture details.
+
+**[qualibrate](https://qua-platform.github.io/qualibrate/)** is the calibration
+orchestration layer: it wraps a QUAM model plus a QUA program into a reusable,
+trackable `QualibrationNode` (what each script in `calibrations/` defines), and can
+chain nodes together into a `QualibrationGraph` for multi-step bring-up or retuning
+workflows. It also owns its own run history, storage layout, and CLI, configured via
+`config/qualibrate/`.
+
+**[qualibration-libs](https://github.com/qua-platform/qualibration-libs)** is a
+helper library used inside calibration nodes for the parts common to most
+calibrations — fetching and shaping result data, running simulations, common
+parameter definitions, fitting/analysis utilities. You'll see it imported throughout
+`calibrations/` and `calibration_utils/`.
+
+**iqcc-cloud-client** is the cloud connectivity layer. Its `IQCC_Cloud` client
+fetches the latest known state and wiring of your quantum system from the cloud
+(`user_scripts/download_state_and_wiring.py`, or just `uv run download_state_and_wiring`) — this is what keeps the QUAM model in
+`config/quam-state/` in sync with the real hardware, and what `install.py` uses to
+populate it on first setup.
+
+## Technical repo details
+
+{% if environment == 'learn' -%}
+### Installing
+
+This checkout lives in the IQCC Learn JupyterLab environment, where the QM stack is
+preinstalled. Run once, with the kernel's Python:
+
+```
+python learn_setup.py
+```
+
+This creates the working folders, adds a small `iqcc_workspace.pth` to your Python's
+site-packages so `calibration_utils` is importable (delete it to undo), and configures
+`qualibrate` for this project, then downloads the latest `state.json` and `wiring.json`
+into `config/quam-state/{{ backend }}/` (the nodes load state from there). If the IQCC
+cloud rejects your credentials it fails and says nodes can't run until that's fixed.
+It's idempotent — safe to re-run any time, which refreshes the state from the cloud
+(`python learn_setup.py --no-iqcc-setup` re-does only the setup and leaves the state alone).
+
+{%- else -%}
+### Installing
+
+After checking out the project, run:
+
+```
+uv run install.py
+```
+
+This installs dependencies (`uv sync`), configures `qualibrate` (log folder,
+calibration library folder) with one project per backend, each with its own QUAM
+state folder (`config/quam-state/<backend>/`) and data folder (`data/<backend>/`),
+verifies the environment bootstrap described below is working, and downloads the
+latest QUAM state and wiring of each backend that doesn't have them yet. A backend that
+already has a local `state.json` or `wiring.json` keeps it: the install says so and
+shows how to merge the cloud state in (`sync_state_and_wiring`) or replace it
+(`switch_backend.py <backend> --download`). It asks which backends to set up
+(pick several), or take them from `--backend <name>` (repeatable); re-running it with
+no `--backend` works on the backends you already have. The first backend becomes the
+active one.
+
+The qualibrate configuration (`config/qualibrate/config.toml` and `projects/`) holds
+absolute paths, so it belongs to one machine and folder and is not committed. After
+cloning or moving the workspace, run `uv run install.py` again: it finds your backends
+from their `config/quam-state/<backend>/` folders and rebuilds the configuration for
+the new location. Your state and data are not touched.
+
+For each download it needs an IQCC Cloud API token: it uses `IQCC_API_TOKEN_<BACKEND>`
+(e.g. `IQCC_API_TOKEN_GILBOA`) if set, or `IQCC_API_TOKEN` when only one backend is
+being set up, else a token already saved for that backend in
+`~/.config/iqcc_cloud/config.toml`, else asks you to paste one (Enter skips that
+backend's download, with a warning that you can't run nodes on it yet; so does having
+no terminal). Whatever the source, the token is then checked against IQCC cloud — if
+the cloud rejects it (or has no state for that backend) the install fails and says so,
+since no node can run without the downloaded state. `--no-iqcc-setup` skips the token
+and download step entirely. It's idempotent — safe to re-run any time; it never
+overwrites your local state.
+
+### Backends
+
+Your checkout has the calibration nodes for the hardware of the backends you chose
+(the common nodes, plus the fixed-frequency and/or flux-tunable ones); the **active
+backend** decides what they run on. It's the active `qualibrate` project, and it picks
+the QUAM state folder the nodes load and save, the data folder runs are written to, and
+the QUAM class (`config/quam_builder/` maps each backend to its hardware). A node meant
+for other hardware than the active backend's fails when it runs.
+
+```
+uv run python user_scripts/switch_backend.py                       # list backends, show the active one
+uv run python user_scripts/switch_backend.py <backend>             # switch
+uv run python user_scripts/switch_backend.py <backend> --download  # switch, then pull its latest state
+uv run install.py --backend <backend>                              # add a backend (same hardware as one you have)
+uv run install.py --backend <backend>:<hardware>                   # add a backend that isn't on the built-in list
+```
+
+The built-in list (`BACKEND_TO_FEATURES` in `config/quam_builder/`) maps each backend to its
+hardware. For any other backend, give its hardware — `fixed_freq`, `tunable_transmon` or
+`tunable_coupler` — after a colon; `install.py` records it in `config/backends.toml` (commit it
+with the checkout).
+
+A backend with other hardware also needs that hardware's nodes. Add it from the folder
+that contains this checkout with the setup script, which renders those nodes too and
+then sets the backend up (state and token included):
+
+```
+uv run https://raw.githubusercontent.com/i-qcc/iqcc-testbed-workspace/cloud/iqcc_setup.py --update <this-folder> --backend <backend>
+```
+
+`qualibrate project switch <backend>` does the same switch. The notebooks, the marimo
+app and the `qualibrate` web app follow the active backend too.
+
+Calibration runs update your local `state.json`, and the cloud state may have moved on
+since you downloaded it. A fresh download overwrites your local changes;
+`sync_state_and_wiring.py` merges instead. It compares three versions of `state.json`
+value by value: the cloud version your files were downloaded from, your local file, and
+the latest cloud state. A value only the cloud changed is taken from the cloud; a value
+you changed (or both changed) is asked about, and Enter picks the cloud value.
+`wiring.json` is always copied from the cloud.
+
+```
+uv run sync_state_and_wiring                  # dry run for the active backend: lists the open decisions
+uv run sync_state_and_wiring --diff           # also open a cloud-vs-merged diff in VS Code
+uv run sync_state_and_wiring --apply          # ask about each decision, then write
+uv run sync_state_and_wiring --apply --prefer local   # answer them all in bulk (local | cloud)
+```
+
+To keep a value local without being asked, pin its path with `--keep 'qubits/*/resonator/operations/readout_drachma'`
+or one pattern per line in a `.sync_keep` file at the checkout root. Before writing, the old
+files are copied to `.sync_backup/<timestamp>/` inside the state folder. Run it on the
+active backend (switch first with `switch_backend.py`).
+
+{%- endif %}
+
+### Pulling template updates
+
+This workspace was rendered from [i-qcc/iqcc-testbed-workspace](https://github.com/i-qcc/iqcc-testbed-workspace)
+with [Copier](https://copier.readthedocs.io/). To pick up changes made to the
+template since your checkout was rendered, run `copier update --trust --skip-answered` from this
+directory. The workspace is already a git repository, but Copier needs a clean
+working tree, so commit your own changes first. If your edits overlap the
+template's, Copier leaves `<<<<<<<` / `=======` / `>>>>>>>` conflict markers in the
+affected files: resolve them{% if environment != 'learn' %}, then run `uv run install.py --no-iqcc-setup` and the `git rm --cached` command it prints{% endif %} and commit.
+
+{% if environment != 'learn' -%}
+### Environment variables
+
+This project's `.venv` automatically sets three environment variables on every
+interpreter startup (`uv run`, an activated venv, `.venv/bin/qualibrate`,
+`calibrations/*.py`, pytest, Jupyter kernels) via a `.pth` file installed into
+`site-packages` at `uv sync` time. There is no shell rc file involved, and the
+project's values always win over anything already set in your environment.
+
+| Variable | Value |
+|---|---|
+| `REPO_ROOT` | this checkout's root |
+| `QUALIBRATE_CONFIG_FILE` | `<REPO_ROOT>/config/qualibrate` (a directory) |
+| `IQCC_DEFAULT_TIMEOUT` | from `pyproject.toml`'s `[tool.iqcc] default-timeout` |
+
+There is no `QUAM_STATE_PATH`: the active backend's `qualibrate` project holds the
+QUAM state path, and the bootstrap unsets an inherited `QUAM_STATE_PATH` (it would
+override the project). Set `IQCC_BOOTSTRAP_QUIET=1` to silence the warnings printed to
+stderr when an inherited value gets replaced or unset.
+
+The bootstrap module lives at `_build_assets/_iqcc_bootstrap.py` and is
+copied into `site-packages` at install time. Editing it requires
+`uv sync --reinstall-package iqcc_client_tools` to take effect.
+{%- endif %}

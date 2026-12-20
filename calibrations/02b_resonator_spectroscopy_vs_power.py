@@ -1,0 +1,322 @@
+# %% {Imports}
+from dataclasses import asdict
+
+import matplotlib.pyplot as plt
+import numpy as np
+import xarray as xr
+
+from qm.qua import *
+
+from qualang_tools.loops import from_array
+from qualang_tools.multi_user import qm_session
+from qualang_tools.results import progress_counter
+from qualang_tools.units import unit
+
+from qualibration_libs.core import tracked_updates
+from qualibration_libs.data import XarrayDataFetcher
+from qualibration_libs.parameters import get_qubits
+from qualibration_libs.runtime import simulate_and_plot
+from quam_builder.tools.power_tools import calculate_voltage_scaling_factor
+
+from qualibrate import QualibrationNode
+
+from config.quam_builder import Quam
+
+from calibration_utils.resonator_spectroscopy_vs_amplitude import (
+    Parameters,
+    fit_raw_data,
+    log_fitted_results,
+    plot_raw_data_with_fit,
+    process_raw_dataset,
+)
+
+# %% {Node initialisation}
+description = """
+        RESONATOR SPECTROSCOPY VERSUS READOUT POWER
+This sequence involves measuring the resonator by sending a readout pulse and
+demodulating the signals to extract the 'I' and 'Q' quadratures for all resonators
+simultaneously. This is done across various readout frequencies and amplitudes.
+Based on the results, one can determine if a qubit is coupled to the resonator by
+noting the resonator frequency splitting. This information can then be used to adjust
+the readout amplitude, choosing a readout amplitude value just before the observed
+frequency splitting.
+
+Prerequisites:
+    - Having calibrated the resonator frequency (node 02a_resonator_spectroscopy.py).
+    - Having specified the desired flux point if relevant (qubit.z.flux_point).
+
+State update:
+    - The readout frequency at the optimal readout power: qubit.resonator.f_01 & qubit.resonator.RF_frequency
+    - The readout power: qubit.resonator.set_output_power()
+    - The resonator linewidth (FWHM) at that power: qubit.resonator.extras["kappa_hz"]
+
+Analysis: every power row is fitted with a Lorentzian (amplitude and phase delay). Rows with enough
+signal, an undistorted line and the center at least FWHM/2 inside the scan are kept, and the optimal
+power is the middle of the plateau where the fit R^2 is near its best: a power in the middle of the
+good window where the line is closest to a clean Lorentzian, as a starting point for a later
+readout-fidelity optimisation. Set measurement_type for reflection or transmission.
+"""
+
+
+# Be sure to include [Parameters, Quam] so the node has proper type hinting
+node = QualibrationNode[
+    Parameters, Quam
+](
+    name="02b_resonator_spectroscopy_vs_power",  # Name should be unique
+    description=description,  # Describe what the node is doing, which is also reflected in the QUAlibrate GUI
+    parameters=Parameters(),  # Node parameters defined under quam_experiment/experiments/node_name,
+    machine=Quam.load(),
+)
+
+
+# Any parameters that should change for debugging purposes only should go in here
+# These parameters are ignored when run through the GUI or as part of a graph
+@node.run_action(skip_if=node.modes.external)
+def custom_param(node: QualibrationNode[Parameters, Quam]):
+    """Allow the user to locally set the node parameters for debugging purposes, or execution in the Python IDE."""
+    # You can get type hinting in your IDE by typing node.parameters.
+    # node.parameters.qubits = None
+    # node.parameters.max_power_dbm = -5
+    # node.parameters.min_power_dbm = -40
+    # node.parameters.frequency_span_in_mhz = 30
+    # node.parameters.num_power_points = 30
+    # node.parameters.frequency_step_in_mhz = 0.1
+    # node.parameters.max_amp = 1.0
+
+
+# %% {Create_QUA_program}
+@node.run_action(skip_if=node.parameters.load_data_id is not None)
+def create_qua_program(node: QualibrationNode[Parameters, Quam]):
+    """Create the sweep axes and generate the QUA program from the pulse sequence and the node parameters."""
+    # Class containing tools to help handle units and conversions.
+    u = unit(coerce_to_integer=True)
+    # Get the active qubits from the node and organize them by batches
+    node.namespace["qubits"] = qubits = get_qubits(node)
+    num_qubits = len(qubits)
+    # Update the readout power to match the desired range, this change will be reverted at the end of the node.
+    node.namespace["tracked_resonators"] = []
+    for i, qubit in enumerate(qubits):
+        with tracked_updates(
+            qubit.resonator, auto_revert=False, dont_assign_to_none=True
+        ) as resonator:
+            resonator.set_output_power(
+                power_in_dbm=node.parameters.max_power_dbm,
+                max_amplitude=node.parameters.max_amp,
+            )
+            node.namespace["tracked_resonators"].append(resonator)
+
+    # Extract the sweep parameters and axes from the node parameters
+    n_avg = node.parameters.num_shots
+    # The readout amplitude sweep (as a pre-factor of the readout amplitude) - must be within [-2; 2)
+    amp_min = calculate_voltage_scaling_factor(
+        node.parameters.max_power_dbm, node.parameters.min_power_dbm
+    )
+    amps = np.geomspace(amp_min, 1, node.parameters.num_power_points)
+    power_dbm = np.linspace(
+        node.parameters.min_power_dbm,
+        node.parameters.max_power_dbm,
+        node.parameters.num_power_points,
+    )
+    # The frequency sweep around the resonator resonance frequency
+    span = node.parameters.frequency_span_in_mhz * u.MHz
+    step = node.parameters.frequency_step_in_mhz * u.MHz
+    dfs = np.arange(-span / 2, +span / 2, step)
+
+    # Register the sweep axes to be added to the dataset when fetching data
+    node.namespace["sweep_axes"] = {
+        "qubit": xr.DataArray(qubits.get_names()),
+        "detuning": xr.DataArray(
+            dfs, attrs={"long_name": "readout frequency", "units": "Hz"}
+        ),
+        "power": xr.DataArray(
+            power_dbm, attrs={"long_name": "readout power", "units": "dBm"}
+        ),
+    }
+
+    # The QUA program stored in the node namespace to be transfer to the simulation and execution run_actions
+    with program() as node.namespace["qua_program"]:
+        # Declare 'I' and 'Q' and the corresponding streams for the two resonators.
+        # For instance, here 'I' is a python list containing two QUA fixed variables.
+        I, I_st, Q, Q_st, n, n_st = node.machine.declare_qua_variables()
+        a = declare(fixed)  # QUA variable for the readout amplitude pre-factor
+        df = declare(int)  # QUA variable for the readout frequency
+
+        # Initialize the QPU in terms of flux points (flux tunable transmons and/or tunable couplers)
+        node.machine.initialize_qpu()
+        align()
+
+        for multiplexed_qubits in qubits.batch():
+            with for_(n, 0, n < n_avg, n + 1):  # QUA for_ loop for averaging
+                save(n, n_st)
+                # QUA loops sweeping the frequency (outer) and the readout amplitude (inner)
+                with for_(*from_array(df, dfs)), for_each_(a, amps):
+                    for i, qubit in multiplexed_qubits.items():
+                        rr = qubit.resonator
+                        # Update the resonator frequencies for all resonators
+                        update_frequency(rr.name, df + rr.intermediate_frequency)
+                        # readout the resonator
+                        rr.measure(
+                            node.parameters.operation,
+                            qua_vars=(I[i], Q[i]),
+                            amplitude_scale=a,
+                        )
+                        # wait for the resonator to deplete
+                        rr.wait(rr.depletion_time * u.ns)
+                        # save data
+                        save(I[i], I_st[i])
+                        save(Q[i], Q_st[i])
+            align()
+
+        with stream_processing():
+            n_st.save("n")
+            for i in range(num_qubits):
+                I_st[i].buffer(len(amps)).buffer(len(dfs)).average().save(f"I{i + 1}")
+                Q_st[i].buffer(len(amps)).buffer(len(dfs)).average().save(f"Q{i + 1}")
+
+
+# %% {Simulate}
+@node.run_action(
+    skip_if=node.parameters.load_data_id is not None or not node.parameters.simulate
+)
+def simulate_qua_program(node: QualibrationNode[Parameters, Quam]):
+    """Connect to the QOP and simulate the QUA program"""
+    # Connect to the QOP
+    qmm = node.machine.connect()
+    # Get the config from the machine
+    config = node.machine.generate_config()
+    # Simulate the QUA program, generate the waveform report and plot the simulated samples
+    samples, fig, wf_report = simulate_and_plot(
+        qmm, config, node.namespace["qua_program"], node.parameters
+    )
+    # Store the figure, waveform report and simulated samples
+    node.results["simulation"] = {
+        "figure": fig,
+        "wf_report": wf_report,
+        "samples": samples,
+    }
+
+
+# %% {Execute}
+@node.run_action(
+    skip_if=node.parameters.load_data_id is not None or node.parameters.simulate
+)
+def execute_qua_program(node: QualibrationNode[Parameters, Quam]):
+    """Connect to the QOP, execute the QUA program and fetch the raw data and store it in a xarray dataset called "ds_raw"."""
+    # Connect to the QOP
+    qmm = node.machine.connect()
+    # Get the config from the machine
+    config = node.machine.generate_config()
+    # Execute the QUA program only if the quantum machine is available (this is to avoid interrupting running jobs).
+    with qm_session(qmm, config, timeout=node.parameters.timeout) as qm:
+        # The job is stored in the node namespace to be reused in the fetching_data run_action
+        node.namespace["job"] = job = qm.execute(node.namespace["qua_program"])
+        # Display the progress bar
+        data_fetcher = XarrayDataFetcher(job, node.namespace["sweep_axes"])
+        for dataset in data_fetcher:
+            progress_counter(
+                data_fetcher["n"],
+                node.parameters.num_shots,
+                start_time=data_fetcher.t_start,
+            )
+        # Display the execution report to expose possible runtime errors
+        node.log(job.execution_report())
+    # Register the raw dataset
+    node.results["ds_raw"] = dataset
+
+
+# %% {Load_historical_data}
+@node.run_action(skip_if=node.parameters.load_data_id is None)
+def load_data(node: QualibrationNode[Parameters, Quam]):
+    """Load a previously acquired dataset."""
+    # load_from_id replaces every parameter with the stored run's; keep the ones set explicitly for
+    # this replay (e.g. measurement_type, which older runs don't have) on top of them.
+    overrides = {
+        k: getattr(node.parameters, k) for k in node.parameters.model_fields_set
+    }
+    # Load the specified dataset
+    node.load_from_id(node.parameters.load_data_id)
+    for k, v in overrides.items():
+        setattr(node.parameters, k, v)
+    # Get the active qubits from the loaded node parameters
+    node.namespace["qubits"] = get_qubits(node)
+
+
+# %% {Analyse_data}
+@node.run_action(skip_if=node.parameters.simulate)
+def analyse_data(node: QualibrationNode[Parameters, Quam]):
+    """Analyse the raw data and store the fitted data in another xarray dataset "ds_fit" and the fitted results in the "fit_results" dictionary."""
+    # TODO: requires manual setting of the readout power since the analysis isn't robust enough...
+    node.results["ds_raw"] = process_raw_dataset(node.results["ds_raw"], node)
+    node.results["ds_fit"], fit_results = fit_raw_data(node.results["ds_raw"], node)
+    node.results["fit_results"] = {k: asdict(v) for k, v in fit_results.items()}
+
+    # Log the relevant information extracted from the data analysis
+    log_fitted_results(node.results["fit_results"], log_callable=node.log)
+    node.outcomes = {
+        qubit_name: ("successful" if fit_result["success"] else "failed")
+        for qubit_name, fit_result in node.results["fit_results"].items()
+    }
+
+
+# %% {Plot_data}
+@node.run_action(skip_if=node.parameters.simulate)
+def plot_data(node: QualibrationNode[Parameters, Quam]):
+    """Plot the raw and fitted data in specific figures whose shape is given by qubit.grid_location."""
+    qubits, ds_raw, ds_fit = (
+        node.namespace["qubits"],
+        node.results["ds_raw"],
+        node.results["ds_fit"],
+    )
+    figures = {
+        "amplitude": plot_raw_data_with_fit(
+            ds_raw, qubits, ds_fit, clip_left_mhz=node.parameters.outlier_clip_left_mhz
+        ),
+        "phase_delay": plot_raw_data_with_fit(
+            ds_raw,
+            qubits,
+            ds_fit,
+            variable="phase_delay",
+            title="Resonator spectroscopy vs power (phase delay)",
+            clip_left_mhz=None,
+            clip_right_mhz=None,
+        ),
+    }
+    plt.show()
+    # Store the generated figures
+    node.results["figures"] = figures
+
+
+# %% {Update_state}
+@node.run_action(skip_if=node.parameters.simulate)
+def update_state(node: QualibrationNode[Parameters, Quam]):
+    """Update the relevant parameters if the qubit data analysis was successful."""
+    # Revert the change done at the beginning of the node
+    for tracked_resonator in node.namespace.get("tracked_resonators", []):
+        tracked_resonator.revert_changes()
+
+    # Update the state
+    with node.record_state_updates():
+        for q in node.namespace["qubits"]:
+            if node.outcomes[q.name] == "failed":
+                continue
+
+            # Update the readout power
+            q.resonator.set_output_power(
+                power_in_dbm=node.results["fit_results"][q.name]["optimal_power"],
+                max_amplitude=node.parameters.max_amp,
+            )
+            # Update the readout frequency for the given flux point
+            q.resonator.f_01 += node.results["fit_results"][q.name]["frequency_shift"]
+            q.resonator.RF_frequency += node.results["fit_results"][q.name][
+                "frequency_shift"
+            ]
+            # The resonator linewidth (FWHM) at the chosen power, as in 02a
+            q.resonator.extras["kappa_hz"] = float(
+                node.results["fit_results"][q.name]["fwhm"]
+            )
+
+
+# %% {Save_results}
+@node.run_action()
+def save_results(node: QualibrationNode[Parameters, Quam]):
+    node.save()
